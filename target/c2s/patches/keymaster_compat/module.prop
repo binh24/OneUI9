@@ -1,0 +1,4 @@
+id=keymaster_compat
+name=Experimental c2s Keymaster boot ordering
+author=ogabrielcavalieri
+description=Prepare legacy Keymaster and TEEgris directories before earlyBootEnded without removing security barriers.

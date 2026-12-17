@@ -2,7 +2,7 @@
 EXTREMEKRNL_REPO="https://github.com/At30c/SSM_990v2BYEXTREME/"
 
 KERNEL_MODEL="$TARGET_CODENAME"
-KERNEL_CACHE_VERSION="2"
+KERNEL_CACHE_VERSION="3"
 KERNEL_PATCH_DIR="$MODPATH/patches"
 
 GET_FILE_SHA256()
@@ -37,6 +37,9 @@ GET_KERNEL_CACHE_KEY()
         git -C "$KERNEL_TMP_DIR" submodule status --recursive
         printf 'patchset=%s\n' "$(GET_KERNEL_PATCHSET_DIGEST)"
         printf 'integration=%s\n' "$(GET_FILE_SHA256 "$MODPATH/customize.sh")"
+        if [[ "$TARGET_CODENAME" == "c2s" ]]; then
+            printf 'ramdisk-validator=%s\n' "$(GET_FILE_SHA256 "$SRC_DIR/scripts/check-c2s-boot.py")"
+        fi
         printf 'main: model=%s ksu=y recovery=n\n' "$KERNEL_MODEL"
         if [[ "$TARGET_CODENAME" != "r8s" ]] && [[ "$TARGET_CODENAME" != "z3s" ]]; then
             printf 'main: model=%s ksu=n recovery=n dt_overlay=y\n' "${TARGET_CODENAME}lte"
@@ -313,6 +316,13 @@ REPLACE_KERNEL_BINARIES()
     INIT_KERNEL_SUBMODULES
     APPLY_KERNEL_PATCHES
 
+    if [[ "$TARGET_CODENAME" == "c2s" ]]; then
+        [ "$TARGET_OS_BUILD_SYSTEM_EXT_PARTITION" = false ] ||
+            ABORT "Unexpected c2s system_ext partition layout."
+        python3 "$SRC_DIR/scripts/check-c2s-boot.py" --fix-source "$KERNEL_TMP_DIR/build/ramdisk" ||
+            ABORT "Could not prepare a compatible c2s ramdisk."
+    fi
+
     KERNEL_CACHE_KEY="$(GET_KERNEL_CACHE_KEY)" || ABORT "Could not calculate the kernel cache key."
     KERNEL_COMMIT="$(git -C "$KERNEL_TMP_DIR" rev-parse --short=12 HEAD)" || ABORT "Could not determine the kernel commit."
 
@@ -357,6 +367,11 @@ REPLACE_KERNEL_BINARIES()
                 "$(GET_FILE_SHA256 "$LTE_SRC")" ] ||
                 ABORT "Copied LTE dtbo.img failed checksum verification."
         fi
+    fi
+
+    if [[ "$TARGET_CODENAME" == "c2s" ]]; then
+        python3 "$SRC_DIR/scripts/check-c2s-boot.py" --boot "$WORK_DIR/kernel/boot.img" ||
+            ABORT "c2s boot image is incompatible with the integrated system_ext layout."
     fi
 
     LOG "- Installed verified kernel artifacts for $KERNEL_COMMIT."
