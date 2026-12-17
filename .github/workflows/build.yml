@@ -1,204 +1,170 @@
-name: Build
+name: Build BenlyROM c2s
 
 on:
   workflow_dispatch:
     inputs:
-      build_type:
-        description: 'Build type (debug = Pixeldrain only, test = + GitHub release, release = + OTA XML)'
-        type: choice
-        options:
-          - debug
-          - test
-          - release
-        default: test
-    branches:
-      - 'seventeen'
+      upload_rom:
+        description: 'Upload ROM as a public-repository artifact (only if redistribution is permitted)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: benlyrom-c2s-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
+    name: Build Galaxy Note 20 Ultra (c2s)
     runs-on: ubuntu-24.04
-
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [c2s, c1s, x1s, y2slte, y2s, z3s, r8s]
-
+    timeout-minutes: 360
+    env:
+      TARGET: c2s
     steps:
-      - name: Checkout repo
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          sudo docker builder prune -a --force || true
+          df -h
+
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          submodules: 'recursive'
+          submodules: recursive
+          persist-credentials: false
 
-      - name: Free disk space (1/3)
+      - name: Install build packages
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force
-          sudo docker builder prune -a
+          sudo apt-get update
+          sudo apt-get install -y             attr ccache clang ffmpeg libbrotli-dev libbz2-dev             libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev             libzstd-dev lld protobuf-compiler webp             build-essential g++-aarch64-linux-gnu gcc-aarch64-linux-gnu             python-is-python3 python3 wget curl cmake lz4 unzip zip             p7zip-full fuse3 openjdk-17-jdk
 
-      - name: Free disk space (2/3)
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: true
-
-      - name: Free disk space (3/3)
-        uses: rokibhasansagar/slimhub_actions@main
-        with:
-          retain: 'compiler_cmake'
-
-      - name: Set up build environment
+      - name: Prepare kernel modules
         run: |
-          sudo apt update
-          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
-            attr ccache clang ffmpeg libbrotli-dev libbz2-dev \
-            libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
-            libzstd-dev lld protobuf-compiler webp \
-            build-essential g++-aarch64-linux-gnu gcc-aarch64-linux-gnu \
-            python-is-python3 python3 wget curl
-          kernel="$(uname -r)"
-          if (( ${kernel%%.*} < 7 )); then
-            sudo apt-get update
-            sudo apt-get install --yes "linux-modules-extra-${kernel}"
+          if ! sudo modprobe vcan || ! sudo modprobe erofs || ! sudo modprobe f2fs; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+            sudo modprobe erofs
+            sudo modprobe f2fs
           fi
-          sudo modprobe vcan
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          source "$HOME/.cargo/env"
-
-          rustc --version
-          cargo --version
-
-          wget https://raw.githubusercontent.com/kdrag0n/kramflash/refs/heads/master/mkbootimg.py && sudo ln -sf $(pwd)/mkbootimg.py /usr/bin/mkbootimg && chmod +x /usr/bin/mkbootimg
-
-          sudo modprobe erofs f2fs
-
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          echo -n "${{ secrets.PLATFORM_KEY_PK8 }}" | base64 --decode > security/unica_platform.pk8
-          echo -n "${{ secrets.PLATFORM_KEY_PEM }}" | base64 --decode > security/unica_platform.x509.pem
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
-          cache: 'gradle'
+
+      - name: Prepare Rust and Git
+        run: |
+          rustup default stable
+          rustc --version
+          cargo --version
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Verify target and test signing mode
+        run: |
+          source ./buildenv.sh "$TARGET"
+          test "$TARGET_CODENAME" = c2s
+          test "$ROM_IS_OFFICIAL" = false
+          for key in aosp_platform.pk8 aosp_platform.x509.pem aosp_testkey.pk8 aosp_testkey.x509.pem; do
+            test -s "security/$key"
+          done
+          free -h
+          df -h
 
       - name: Build dependencies
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
+          source ./buildenv.sh "$TARGET"
           ./scripts/build_dependencies.sh
 
-      - name: Download stock firmwares
-        uses: nick-fields/retry@v4
-        with:
-          timeout_minutes: 60
-          max_attempts: 3
-          retry_on: error
-          command: source ./buildenv.sh ${{ matrix.target }} && ./scripts/download_fw.sh
-
-      - name: Extract stock firmwares
+      - name: Download Samsung firmwares
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
+          source ./buildenv.sh "$TARGET"
+          for attempt in 1 2 3; do
+            if ./scripts/download_fw.sh; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 30; fi
+          done
+          exit 1
+
+      - name: Extract Samsung firmwares
+        run: |
+          source ./buildenv.sh "$TARGET"
           ./scripts/extract_fw.sh
+          df -h
 
-      - name: Add swap space
+      - name: Verify extracted donor firmware
         run: |
-          SWAP_FILE=$(swapon --show=NAME | tail -n 1)
+          source ./buildenv.sh "$TARGET"
+          marker="$FW_DIR/SM-S926B_EUX/.extracted"
+          test -s "$marker"
+          actual="$(cat "$marker")"
+          echo "Expected donor: $SOURCE_FIRMWARE_VERSION"
+          echo "Extracted donor: $actual"
+          test "$actual" = "$SOURCE_FIRMWARE_VERSION"
 
-          if [ -n "$SWAP_FILE" ]; then
-            echo "Existing swap found: $SWAP_FILE"
-            sudo swapoff "$SWAP_FILE"
-            sudo rm -f "$SWAP_FILE"
+      - name: Configure additional swap if space permits
+        run: |
+          available=$(df --output=avail -B1 / | tail -1)
+          if [ "$available" -ge 26843545600 ]; then
+            sudo fallocate -l 8G /benlyrom.swap
+            sudo chmod 600 /benlyrom.swap
+            sudo mkswap /benlyrom.swap
+            sudo swapon /benlyrom.swap
           else
-            SWAP_FILE="/swapfile"
-            echo "No existing swap found. Creating $SWAP_FILE"
+            echo "Skipping additional swap to preserve build storage."
           fi
-
-          sudo fallocate -l 12G "$SWAP_FILE"
-          sudo chmod 600 "$SWAP_FILE"
-          sudo mkswap "$SWAP_FILE"
-          sudo swapon "$SWAP_FILE"
-
-          echo "Swap configured:"
           free -h
           swapon --show
-      
-      - name: Build ROM
+
+      - name: Build c2s ROM
         run: |
-          source ./buildenv.sh ${{ matrix.target }}
+          source ./buildenv.sh "$TARGET"
           ./scripts/make_rom.sh
-          
-      - name: Upload to Pixeldrain & GitHub Release
-        # Cho phép chạy khi trigger thủ công HOẶC khi push code
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
-        env:
-          PIXELDRAIN_API_KEY: ${{ secrets.PD_API }}
-          GH_TOKEN: ${{ secrets.PAT }}
-          RELEASE_REPO: "ArtisanROM/rom_resources"
-          # Nếu không phải workflow_dispatch thì mặc định lấy 'debug'
-          BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
+
+      - name: Validate and hash ROM
         run: |
+          cd out
           shopt -s nullglob
-          
-          ZIP_FILES=(out/*.zip)
-          if [ ${#ZIP_FILES[@]} -eq 0 ]; then
-            echo "ERROR: No ZIP files found in out/ directory!"
-            ls -la out/ || echo "Directory out/ does not exist."
+          files=(*c2s*.zip)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No c2s ROM ZIP found."
             exit 1
           fi
-
-          for file in "${ZIP_FILES[@]}"; do
-            FILE_NAME=$(basename "$file")
-            FILE_SIZE=$(stat -c%s "$file")
-            FILE_MD5=$(md5sum "$file" | awk '{print $1}')
-            VERSION=$(echo "$FILE_NAME" | grep -oP '\d+\.\d+\.\d+' | head -n 1)
-            [ -z "$VERSION" ] && VERSION="1.0.0" # Mặc định nếu không tìm thấy chuỗi version
-            BUILD_DATE=$(date +%Y-%m-%d)
-
-            # 1. Tải lên Pixeldrain và lấy Link
-            echo "Uploading $FILE_NAME to Pixeldrain..."
-            RESPONSE=$(curl -s -T "$file" -u :$PIXELDRAIN_API_KEY https://pixeldrain.com/api/file/)
-            FILE_ID=$(echo "$RESPONSE" | jq -r '.id')
-
-            if [ "$FILE_ID" = "null" ] || [ -z "$FILE_ID" ]; then
-              echo "ERROR: Failed to upload $FILE_NAME to Pixeldrain."
-              echo "Response: $RESPONSE"
-              exit 1
-            fi
-
-            PIXEL_URL="https://pixeldrain.com/u/$FILE_ID"
-            echo "Pixeldrain URL: $PIXEL_URL"
-
-            # 2. Tạo GitHub Release (Áp dụng cho 'release' và 'test')
-            if [ "$BUILD_TYPE" = "release" ] || [ "$BUILD_TYPE" = "test" ]; then
-              TAG_NAME="v$VERSION-${{ matrix.target }}"
-              RELEASE_NAME="${VERSION}-${{ matrix.target }}-${BUILD_DATE}"
-
-              echo "Creating GitHub Release: $RELEASE_NAME"
-
-              RELEASE_BODY="### Download Link\n- **Pixeldrain:** [$FILE_NAME]($PIXEL_URL)\n\n**MD5:** \`$FILE_MD5\`\n**Size:** $FILE_SIZE bytes"
-
-              RELEASE_DATA=$(jq -n \
-                --arg tag "$TAG_NAME" \
-                --arg name "$RELEASE_NAME" \
-                --arg body "$RELEASE_BODY" \
-                '{ tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false }')
-
-              RELEASE_RESPONSE=$(curl -s -X POST \
-                -H "Authorization: token $GH_TOKEN" \
-                -H "Content-Type: application/json" \
-                -d "$RELEASE_DATA" \
-                "https://api.github.com/repos/$RELEASE_REPO/releases")
-
-              RELEASE_ID=$(echo "$RELEASE_RESPONSE" | jq -r '.id')
-              if [ "$RELEASE_ID" = "null" ] || [ -z "$RELEASE_ID" ]; then
-                echo "ERROR: Release not created. Check GH_TOKEN and permissions."
-                echo "Response: $RELEASE_RESPONSE"
-                exit 1
-              fi
-              echo "Release created successfully. ID: $RELEASE_ID"
-            fi
+          for file in "${files[@]}"; do
+            unzip -tq "$file"
           done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          ls -lh "${files[@]}"
+          cat SHA256SUMS.txt
+          {
+            echo '### c2s experimental build'
+            echo 'Test signing keys; ZIP integrity verified, not tested on hardware.'
+            echo 'Commit: ${{ github.sha }}'
+            echo '~~~'
+            cat SHA256SUMS.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ROM artifact
+        if: ${{ inputs.upload_rom }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: BenlyROM-c2s-${{ github.run_number }}
+          path: |
+            out/*c2s*.zip
+            out/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Resource diagnostics
+        if: always()
+        run: |
+          free -h
+          df -h
