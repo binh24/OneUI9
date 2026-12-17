@@ -2,16 +2,27 @@ name: Build BenlyROM c2s
 
 on:
   workflow_dispatch:
+    inputs:
+      upload_rom:
+        description: 'Upload ROM as a public-repository artifact (only if redistribution is permitted)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
+  group: benlyrom-c2s-${{ github.ref }}
   group: benlyrom-c2s
   cancel-in-progress: false
 
 jobs:
   build:
+    name: Build Galaxy Note 20 Ultra (c2s)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      TARGET: c2s
     name: Build Galaxy Note 20 Ultra
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -23,6 +34,11 @@ jobs:
       - name: Free disk space
         run: |
           df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          sudo docker builder prune -a --force || true
+          df -h
+
 
           sudo rm -rf \
             /usr/share/dotnet \
@@ -41,6 +57,27 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             attr ccache clang ffmpeg libbrotli-dev libbz2-dev             libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev             libzstd-dev lld protobuf-compiler webp             build-essential g++-aarch64-linux-gnu gcc-aarch64-linux-gnu             python-is-python3 python3 wget curl cmake lz4 unzip zip             p7zip-full fuse3 openjdk-17-jdk
+
+      - name: Prepare kernel modules
+        run: |
+          if ! sudo modprobe vcan || ! sudo modprobe erofs || ! sudo modprobe f2fs; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+            sudo modprobe erofs
+            sudo modprobe f2fs
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Rust and Git
       - name: Configure JDK 17
         uses: actions/setup-java@v5
         with:
@@ -92,6 +129,17 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Verify target and test signing mode
+        run: |
+          source ./buildenv.sh "$TARGET"
+          test "$TARGET_CODENAME" = c2s
+          test "$ROM_IS_OFFICIAL" = false
+          for key in aosp_platform.pk8 aosp_platform.x509.pem aosp_testkey.pk8 aosp_testkey.x509.pem; do
+            test -s "security/$key"
+          done
 
       - name: Configure Git
         run: |
@@ -121,6 +169,13 @@ jobs:
       - name: Download Samsung firmwares
         run: |
           source ./buildenv.sh "$TARGET"
+          for attempt in 1 2 3; do
+            if ./scripts/download_fw.sh; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 30; fi
+          done
+          exit 1
           ./scripts/download_fw.sh
           df -h
 
@@ -130,6 +185,10 @@ jobs:
           ./scripts/extract_fw.sh
           df -h
 
+      - name: Configure additional swap if space permits
+        run: |
+          available=$(df --output=avail -B1 / | tail -1)
+          if [ "$available" -ge 26843545600 ]; then
       - name: Configure additional swap
         run: |
           if [ "$(df --output=avail -BG / | tail -1 | tr -dc '0-9')" -ge 25 ]; then
@@ -138,6 +197,12 @@ jobs:
             sudo mkswap /benlyrom.swap
             sudo swapon /benlyrom.swap
           else
+            echo "Skipping additional swap to preserve build storage."
+          fi
+          free -h
+          swapon --show
+
+      - name: Build c2s ROM
             echo "Insufficient storage for additional swap."
           fi
 
@@ -149,6 +214,11 @@ jobs:
           source ./buildenv.sh "$TARGET"
           ./scripts/make_rom.sh
 
+      - name: Validate and hash ROM
+        run: |
+          cd out
+          shopt -s nullglob
+          files=(*c2s*.zip)
       - name: Validate output
         run: |
           cd out
@@ -160,6 +230,23 @@ jobs:
             echo "No c2s ROM ZIP found."
             exit 1
           fi
+          for file in "${files[@]}"; do
+            unzip -tq "$file"
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          ls -lh "${files[@]}"
+          cat SHA256SUMS.txt
+          {
+            echo '### c2s experimental build'
+            echo 'Test signing keys; ZIP integrity verified, not tested on hardware.'
+            echo 'Commit: ${{ github.sha }}'
+            echo '~~~'
+            cat SHA256SUMS.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ROM artifact
+        if: ${{ inputs.upload_rom }}
 
           for file in "${files[@]}"; do
             unzip -tq "$file"
@@ -181,6 +268,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+      - name: Resource diagnostics
       - name: Build summary
         if: always()
         run: |
